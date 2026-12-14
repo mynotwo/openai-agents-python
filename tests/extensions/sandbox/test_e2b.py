@@ -852,12 +852,7 @@ def _is_helper_invoke_command(command: str) -> bool:
 
 
 def _is_helper_present_command(command: str) -> bool:
-    parts = shlex.split(command)
-    return (
-        len(parts) == 3
-        and parts[:2] == ["test", "-x"]
-        and parts[2].startswith("/tmp/openai-agents/bin/")
-    )
+    return RESOLVE_WORKSPACE_PATH_HELPER.present_marker in command
 
 
 @pytest.mark.asyncio

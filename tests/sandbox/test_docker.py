@@ -427,7 +427,7 @@ class _HostBackedDockerSession(DockerSandboxSession):
         helper_path = str(RESOLVE_WORKSPACE_PATH_HELPER.install_path)
         if cmd[:2] == ["sh", "-c"] and RESOLVE_WORKSPACE_PATH_HELPER.install_marker in cmd[2]:
             return ExecResult(stdout=b"", stderr=b"", exit_code=0)
-        if cmd == ["test", "-x", helper_path]:
+        if cmd == list(RESOLVE_WORKSPACE_PATH_HELPER.present_command()):
             return ExecResult(stdout=b"", stderr=b"", exit_code=0)
         if cmd[:2] == ["sh", "-c"] and "READ_PATH_PROBE_V3" in cmd[2]:
             if self._read_probe_exit_code is not None:

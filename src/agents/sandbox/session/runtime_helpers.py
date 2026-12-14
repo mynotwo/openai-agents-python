@@ -7,6 +7,7 @@ from typing import Final
 
 _HELPER_INSTALL_ROOT: Final[PurePosixPath] = PurePosixPath("/tmp/openai-agents/bin")
 _INSTALL_MARKER: Final[str] = "INSTALL_RUNTIME_HELPER_V1"
+_PRESENT_MARKER: Final[str] = "VERIFY_RUNTIME_HELPER_V1"
 
 _RESOLVE_WORKSPACE_PATH_SCRIPT: Final[str] = """
 #!/bin/sh
@@ -291,6 +292,7 @@ class RuntimeHelperScript:
     content: str
     install_path: PurePath
     install_marker: str = _INSTALL_MARKER
+    present_marker: str = _PRESENT_MARKER
 
     @classmethod
     def from_content(cls, *, name: str, content: str) -> RuntimeHelperScript:
@@ -298,8 +300,10 @@ class RuntimeHelperScript:
         install_path = _HELPER_INSTALL_ROOT / f"{name}-{digest}"
         return cls(name=name, content=content, install_path=install_path)
 
+    def _expected_sha256(self) -> str:
+        return hashlib.sha256(f"{self.content}\n".encode()).hexdigest()
+
     def install_command(self) -> tuple[str, ...]:
-        tmp_template = f"{self.install_path}.tmp.$$"
         heredoc = f"OPENAI_AGENTS_HELPER_{self.install_path.name.upper().replace('-', '_')}"
         return (
             "sh",
@@ -309,7 +313,7 @@ class RuntimeHelperScript:
 set -eu
 
 dest="$1"
-tmp="{tmp_template}"
+tmp="$dest.tmp.$$"
 
 mkdir -p -- "$(dirname -- "$dest")"
 
@@ -318,19 +322,23 @@ cleanup() {{
 }}
 trap cleanup EXIT INT TERM
 
-cat > "$tmp" <<'{heredoc}'
+rm -f -- "$tmp"
+(set -C; cat > "$tmp") <<'{heredoc}'
 {self.content}
 {heredoc}
 chmod 0555 "$tmp"
-if [ -d "$dest" ]; then
+if [ ! -L "$dest" ] && [ -d "$dest" ]; then
     rm -rf -- "$dest"
 fi
-if [ -x "$dest" ] && command -v cmp >/dev/null 2>&1 && cmp -s "$dest" "$tmp"; then
+if [ ! -L "$dest" ] && [ -f "$dest" ] && [ -r "$dest" ] && [ -x "$dest" ] \
+    && command -v cmp >/dev/null 2>&1 && cmp -s "$dest" "$tmp"; then
     rm -f -- "$tmp"
     trap - EXIT INT TERM
     exit 0
 fi
-rm -f -- "$dest"
+if [ -L "$dest" ]; then
+    rm -f -- "$dest"
+fi
 mv -f -- "$tmp" "$dest"
 trap - EXIT INT TERM
 """.strip(),
@@ -339,7 +347,38 @@ trap - EXIT INT TERM
         )
 
     def present_command(self) -> tuple[str, ...]:
-        return ("test", "-x", str(self.install_path))
+        return (
+            "sh",
+            "-c",
+            f"""
+# {self.present_marker}
+set -eu
+
+dest="$1"
+expected="$2"
+
+[ ! -L "$dest" ] && [ -f "$dest" ] && [ -r "$dest" ] && [ -x "$dest" ] || exit 1
+
+if command -v sha256sum >/dev/null 2>&1; then
+    out=$(sha256sum < "$dest")
+    actual=${{out%%[[:space:]]*}}
+elif command -v shasum >/dev/null 2>&1; then
+    out=$(shasum -a 256 < "$dest")
+    actual=${{out%%[[:space:]]*}}
+elif command -v openssl >/dev/null 2>&1; then
+    out=$(openssl dgst -sha256 < "$dest")
+    actual=${{out##* }}
+    actual=${{actual##*=}}
+else
+    exit 1
+fi
+
+[ -n "$actual" ] && [ "$actual" = "$expected" ]
+""".strip(),
+            "sh",
+            str(self.install_path),
+            self._expected_sha256(),
+        )
 
 
 RESOLVE_WORKSPACE_PATH_HELPER: Final[RuntimeHelperScript] = RuntimeHelperScript.from_content(

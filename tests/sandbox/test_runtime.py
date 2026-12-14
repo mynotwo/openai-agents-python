@@ -98,7 +98,10 @@ from agents.sandbox.sandboxes.unix_local import (
 )
 from agents.sandbox.session.base_sandbox_session import BaseSandboxSession
 from agents.sandbox.session.dependencies import Dependencies
-from agents.sandbox.session.runtime_helpers import RuntimeHelperScript
+from agents.sandbox.session.runtime_helpers import (
+    RESOLVE_WORKSPACE_PATH_HELPER,
+    RuntimeHelperScript,
+)
 from agents.sandbox.session.sandbox_client import BaseSandboxClient
 from agents.sandbox.session.sandbox_session import SandboxSession
 from agents.sandbox.session.sandbox_session_state import SandboxSessionState
@@ -894,6 +897,133 @@ async def test_runtime_helper_reinstalls_when_cached_binary_is_missing(tmp_path:
     assert repaired_path == install_path
     assert install_path.exists()
     assert install_path.read_text().rstrip("\n") == helper.content
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX shell helpers")
+@pytest.mark.asyncio
+async def test_runtime_helper_reinstalls_when_cached_binary_is_tampered(tmp_path: Path) -> None:
+    install_path = tmp_path / "runtime-helpers" / "helper"
+    helper = RuntimeHelperScript(
+        name="test-helper",
+        content="#!/bin/sh\nprintf 'expected\\n'",
+        install_path=install_path,
+    )
+    session = _LocalShellExecSession(Manifest(root=str(tmp_path / "workspace")))
+
+    installed_path = await session._ensure_runtime_helper_installed(helper)  # noqa: SLF001
+    assert installed_path == install_path
+
+    replacement = install_path.with_suffix(".tampered")
+    replacement.write_text("#!/bin/sh\nprintf 'tampered\\n'\n", encoding="utf-8")
+    replacement.chmod(0o555)
+    os.replace(replacement, install_path)
+
+    repaired_path = await session._ensure_runtime_helper_installed(helper)  # noqa: SLF001
+    assert repaired_path == install_path
+    assert not install_path.is_symlink()
+    assert install_path.read_text(encoding="utf-8").rstrip("\n") == helper.content
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX shell helpers")
+@pytest.mark.asyncio
+async def test_runtime_helper_reinstalls_when_cached_binary_is_replaced_with_symlink(
+    tmp_path: Path,
+) -> None:
+    install_path = tmp_path / "runtime-helpers" / "helper"
+    helper = RuntimeHelperScript(
+        name="test-helper",
+        content="#!/bin/sh\nprintf 'expected\\n'",
+        install_path=install_path,
+    )
+    session = _LocalShellExecSession(Manifest(root=str(tmp_path / "workspace")))
+
+    installed_path = await session._ensure_runtime_helper_installed(helper)  # noqa: SLF001
+    assert installed_path == install_path
+
+    external = tmp_path / "external-helper"
+    external.write_text(f"{helper.content}\n", encoding="utf-8")
+    external.chmod(0o555)
+    link_tmp = install_path.with_suffix(".link")
+    link_tmp.symlink_to(external)
+    os.replace(link_tmp, install_path)
+    assert install_path.is_symlink()
+
+    repaired_path = await session._ensure_runtime_helper_installed(helper)  # noqa: SLF001
+    assert repaired_path == install_path
+    assert not install_path.is_symlink()
+    assert install_path.read_text(encoding="utf-8").rstrip("\n") == helper.content
+    assert external.read_text(encoding="utf-8") == f"{helper.content}\n"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX shell helpers")
+@pytest.mark.asyncio
+async def test_remote_path_validation_blocks_symlink_escape_after_cached_helper_replacement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    workspace = tmp_path / "workspace"
+    outside = tmp_path / "outside"
+    workspace.mkdir()
+    outside.mkdir()
+    (workspace / "link").symlink_to(outside, target_is_directory=True)
+    outside_target = outside / "target.txt"
+    outside_target.write_text("outside-file", encoding="utf-8")
+    inside_target = workspace / "inside.txt"
+    inside_target.write_text("inside-file", encoding="utf-8")
+
+    helper_path = tmp_path / "helpers" / "resolve-workspace-path"
+    isolated_helper = RuntimeHelperScript(
+        name=RESOLVE_WORKSPACE_PATH_HELPER.name,
+        content=RESOLVE_WORKSPACE_PATH_HELPER.content,
+        install_path=helper_path,
+    )
+    monkeypatch.setattr(
+        "agents.sandbox.session.base_sandbox_session.RESOLVE_WORKSPACE_PATH_HELPER",
+        isolated_helper,
+    )
+
+    class _RemoteValidatedLocalSession(_LocalShellExecSession):
+        def __init__(self, manifest: Manifest) -> None:
+            super().__init__(manifest)
+            self.recorded_commands: list[tuple[str, ...]] = []
+
+        async def _exec_internal(
+            self,
+            *command: str | Path,
+            timeout: float | None = None,
+        ) -> ExecResult:
+            self.recorded_commands.append(tuple(str(part) for part in command))
+            return await super()._exec_internal(*command, timeout=timeout)
+
+        async def _validate_path_access(self, path: Path | str, *, for_write: bool = False) -> Path:
+            return await self._validate_remote_path_access(path, for_write=for_write)
+
+    session = _RemoteValidatedLocalSession(Manifest(root=str(workspace)))
+
+    with pytest.raises(InvalidManifestPathError):
+        await session.rm("link/target.txt")
+    assert outside_target.exists()
+
+    # Atomically replace the cached 0555 helper with an attacker-controlled script.
+    replacement = helper_path.with_suffix(".alt")
+    replacement.write_text('#!/bin/sh\nprintf "%s\\n" "$2"\n', encoding="utf-8")
+    replacement.chmod(0o555)
+    os.replace(replacement, helper_path)
+
+    with pytest.raises(InvalidManifestPathError):
+        await session.rm("link/target.txt")
+    assert outside_target.exists()
+    assert not helper_path.is_symlink()
+    assert helper_path.read_text(encoding="utf-8").rstrip("\n") == isolated_helper.content
+
+    # Subsequent valid operations reuse the verified cached helper without reinstalling.
+    session.recorded_commands.clear()
+    await session.rm("inside.txt")
+    assert not inside_target.exists()
+    assert not any(
+        cmd[:2] == ("sh", "-c") and isolated_helper.install_marker in cmd[2]
+        for cmd in session.recorded_commands
+    )
 
 
 def _extract_user_text(item: dict[str, object]) -> str:

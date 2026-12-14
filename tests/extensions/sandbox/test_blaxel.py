@@ -34,6 +34,7 @@ from agents.sandbox.errors import (
     WorkspaceWriteTypeError,
 )
 from agents.sandbox.session.base_sandbox_session import BaseSandboxSession
+from agents.sandbox.session.runtime_helpers import RESOLVE_WORKSPACE_PATH_HELPER
 from agents.sandbox.snapshot import NoopSnapshot
 from agents.sandbox.types import ExposedPortEndpoint
 from agents.sandbox.util.tar_utils import validate_tar_bytes
@@ -87,8 +88,9 @@ def _fake_helper_exec_result(command: str, *, symlinks: dict[str, str]) -> _Fake
             stderr=resolved.stderr,
         )
 
-    if "INSTALL_RUNTIME_HELPER_V1" in command or command.startswith(
-        "test -x /tmp/openai-agents/bin/resolve-workspace-path-"
+    if (
+        RESOLVE_WORKSPACE_PATH_HELPER.install_marker in command
+        or RESOLVE_WORKSPACE_PATH_HELPER.present_marker in command
     ):
         return _FakeExecResult()
 

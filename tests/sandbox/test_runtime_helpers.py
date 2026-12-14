@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path, PurePosixPath
@@ -288,3 +290,118 @@ def test_resolve_workspace_path_helper_allows_nested_read_only_extra_grant_on_re
     assert result.returncode == 0
     assert result.stdout == f"{target.resolve(strict=False)}\n"
     assert result.stderr == ""
+
+
+@requires_posix_shell
+def test_runtime_helper_present_command_verifies_integrity_and_hash_fallbacks(
+    tmp_path: Path,
+) -> None:
+    install_path = tmp_path / "helpers" / "sample-helper"
+    helper = RuntimeHelperScript(
+        name="sample-helper",
+        content="#!/bin/sh\nprintf 'expected\\n'",
+        install_path=install_path,
+    )
+
+    install_result = subprocess.run(
+        helper.install_command(),
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert install_result.returncode == 0
+
+    present_cmd = helper.present_command()
+    assert subprocess.run(present_cmd, check=False, capture_output=True, text=True).returncode == 0
+
+    # Verify each available SHA-256 CLI works in isolation without relying on the others.
+    sh_path = shutil.which("sh") or "/bin/sh"
+    available_hashers = [tool for tool in ("sha256sum", "shasum", "openssl") if shutil.which(tool)]
+    assert available_hashers
+    for tool in available_hashers:
+        tool_path = shutil.which(tool)
+        assert tool_path is not None
+        isolated_bin = tmp_path / f"bin-{tool}"
+        isolated_bin.mkdir()
+        (isolated_bin / tool).symlink_to(tool_path)
+        env = {**os.environ, "PATH": str(isolated_bin)}
+        result = subprocess.run(
+            (sh_path, *present_cmd[1:]),
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        assert result.returncode == 0, f"{tool} fallback failed: {result.stderr}"
+
+    # Missing SHA-256 utilities must fail closed so the caller reinstalls the helper.
+    empty_bin = tmp_path / "bin-empty"
+    empty_bin.mkdir()
+    missing_hasher_result = subprocess.run(
+        (sh_path, *present_cmd[1:]),
+        check=False,
+        capture_output=True,
+        text=True,
+        env={**os.environ, "PATH": str(empty_bin)},
+    )
+    assert missing_hasher_result.returncode != 0
+
+    # Non-executable and unreadable files must fail verification.
+    install_path.chmod(0o444)
+    assert subprocess.run(present_cmd, check=False, capture_output=True, text=True).returncode != 0
+    install_path.chmod(0o111)
+    assert subprocess.run(present_cmd, check=False, capture_output=True, text=True).returncode != 0
+    install_path.chmod(0o555)
+    assert subprocess.run(present_cmd, check=False, capture_output=True, text=True).returncode == 0
+
+    # Tampered regular files must fail verification even when mode 0555 is preserved.
+    tampered = install_path.with_suffix(".tampered")
+    tampered.write_text("#!/bin/sh\nprintf 'tampered\\n'\n", encoding="utf-8")
+    tampered.chmod(0o555)
+    os.replace(tampered, install_path)
+    assert subprocess.run(present_cmd, check=False, capture_output=True, text=True).returncode != 0
+
+    # Symlinks must fail verification even when pointing to identical content.
+    external = tmp_path / "external-identical"
+    external.write_text(f"{helper.content}\n", encoding="utf-8")
+    external.chmod(0o555)
+    symlink_tmp = install_path.with_suffix(".symlink")
+    symlink_tmp.symlink_to(external)
+    os.replace(symlink_tmp, install_path)
+    assert subprocess.run(present_cmd, check=False, capture_output=True, text=True).returncode != 0
+
+    # Directories must fail verification.
+    install_path.unlink()
+    install_path.mkdir()
+    assert subprocess.run(present_cmd, check=False, capture_output=True, text=True).returncode != 0
+
+
+@requires_posix_shell
+def test_runtime_helper_install_command_replaces_symlink_to_directory_safely(
+    tmp_path: Path,
+) -> None:
+    target_dir = tmp_path / "protected-dir"
+    target_dir.mkdir()
+    sentinel = target_dir / "keep.txt"
+    sentinel.write_text("intact", encoding="utf-8")
+
+    install_path = tmp_path / "helpers" / "sample-helper"
+    install_path.parent.mkdir(parents=True)
+    install_path.symlink_to(target_dir, target_is_directory=True)
+
+    helper = RuntimeHelperScript(
+        name="sample-helper",
+        content="#!/bin/sh\nprintf 'expected\\n'",
+        install_path=install_path,
+    )
+    result = subprocess.run(
+        helper.install_command(),
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 0
+    assert not install_path.is_symlink()
+    assert install_path.is_file()
+    assert install_path.read_text(encoding="utf-8").rstrip("\n") == helper.content
+    assert sentinel.read_text(encoding="utf-8") == "intact"

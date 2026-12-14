@@ -2273,7 +2273,7 @@ async def test_modal_normalize_path_reinstalls_helper_after_runtime_replacement(
             if state.sandbox_id is None:
                 state.sandbox_id = "sb-new"
             return ExecResult(stdout=b"", stderr=b"", exit_code=0)
-        if rendered == ["test", "-x", str(RESOLVE_WORKSPACE_PATH_HELPER.install_path)]:
+        if rendered == list(RESOLVE_WORKSPACE_PATH_HELPER.present_command()):
             return ExecResult(stdout=b"", stderr=b"", exit_code=0)
         if rendered and rendered[0] == str(RESOLVE_WORKSPACE_PATH_HELPER.install_path):
             return ExecResult(stdout=b"/workspace/target.txt", stderr=b"", exit_code=0)
@@ -2303,7 +2303,7 @@ async def test_modal_normalize_path_reinstalls_helper_after_runtime_replacement(
     )
     assert any(cmd and cmd[0] == helper_path for cmd in second_run_commands)
     assert commands == [
-        ["test", "-x", helper_path],
+        list(RESOLVE_WORKSPACE_PATH_HELPER.present_command()),
         [helper_path, "/workspace", "/workspace/link.txt", "0"],
     ]
 
@@ -3178,7 +3178,7 @@ async def test_modal_write_chunks_large_payload_before_draining(
                 and RESOLVE_WORKSPACE_PATH_HELPER.install_marker in command[2]
             ):
                 return _FakeWaitResult()
-            if command == ("test", "-x", helper_path):
+            if command == RESOLVE_WORKSPACE_PATH_HELPER.present_command():
                 return _FakeWaitResult()
             if command and command[0] == helper_path:
                 return _FakeWaitResult(stdout=b"/workspace/nested/file.bin")
